@@ -1,4 +1,4 @@
-// libxedrv v21 — injetado no driver Metal TGL 16.0.32 (LC_LOAD_DYLIB). Adapta o driver (era Big Sur) ao Metal do Tahoe 25G241. v16: escritas em buffer pelo caminho 3D (ver "v16"). v17: stencil fora do bloco de 64 KB de outro render target (ver "v17"). v19: mipmaps das texturas zero-copy (ver "v19"). v20: o registrador de crash não toma o lugar dos sinais que o programa já trata (JVM, #20). v21: compute em ordem com render/blit e barreira de compute que funciona em encoder serial (ver "v21").
+// libxedrv v25 — injetado no driver Metal TGL 16.0.32 (LC_LOAD_DYLIB). Adapta o driver (era Big Sur) ao Metal do Tahoe 25G241. v16: escritas em buffer pelo caminho 3D (ver "v16"). v17: stencil fora do bloco de 64 KB de outro render target (ver "v17"). v19: mipmaps das texturas zero-copy (ver "v19"). v20: o registrador de crash não toma o lugar dos sinais que o programa já trata (JVM, #20). v21: compute em ordem com render/blit e barreira de compute que funciona em encoder serial (ver "v21").
 // Mudanças em relação à v7 (xe/build/llvm-bridge/xedrv.m), comparando com o adaptador do IntelIGPU-Tahoe (25G83) e com o layout medido:
 //  1. _descriptorPrivate: o deslocamento de 0x10 começa em 0xa8 (o driver antigo também tem shaderValidation em 0xa0; a v7 punha
 //     textureWriteRoundingMode ali). Layout antigo lido da codificação de tipo do próprio driver:
@@ -444,7 +444,9 @@ static void install_nocomp(void) {
 // compilador e uma amostra dos sucessos (funções vertex/fragment, formatos de cor).
 static IMP g_rp_err, g_rp_opt, g_rp_cb, g_rp_optcb, g_cp_err, g_cp_fn;
 static long g_rp_ok, g_rp_fail;
+static int g_tc_ws; static const void* kTcName = &kTcName;   // v25: fragment function name of each WindowServer pipeline
 static void rp_log(MTLRenderPipelineDescriptor* d, id r, NSError* e, const char* via) {
+  if (r && g_tc_ws && d.fragmentFunction.name) objc_setAssociatedObject(r, kTcName, d.fragmentFunction.name, OBJC_ASSOCIATION_RETAIN);
   if (r) { long n = __sync_add_and_fetch(&g_rp_ok, 1); if (n > 6 && (n & (n - 1))) return; }
   else __sync_add_and_fetch(&g_rp_fail, 1);
   NSString* vf = d.vertexFunction.name, * ff = d.fragmentFunction.name;
@@ -832,9 +834,70 @@ static void install_xhf(void) {
   LOG("v23: correção do desfoque instalada (re=%d ps=%d di=%d)", !!g_xf_re, !!g_xf_ps, !!g_xf_di);
 }
 
+// v25 (10/12): macOS 27 SCREEN-BUFFER SYNC IN WINDOWSERVER. On macOS 27 WindowServer redraws only what changed and, at the
+// start of each frame, brings the screen buffer it is about to draw into up to date itself: one pass, loadAction=Load,
+// that draws the changed rectangles of the other screen buffer (IOSurface-backed, bound as fragment texture 0) with the
+// pipeline ViewportToNDC/TextureCopy, blending off. On this driver that draw writes (0,0,0,0) although the source
+// buffer holds the picture, so each buffer keeps holes where the other one changed and the display alternates between
+// two partial images. Measured by copying both buffers out after each command buffer: source complete, target emptied
+// exactly in the copied rectangles. After such a pass ends, the whole source is copied into the target with a blit,
+// a superset of what the pass meant to copy (the source is the newest complete frame). Only in WindowServer and only on
+// macOS 27 or later (the pass was not seen on 26). XE_TC_NATIVO=1 turns it off; live: 't' in /private/var/tmp/xedrv.off.
+static IMP g_tc_re, g_tc_ps, g_tc_ft, g_tc_end; static volatile int g_tc_off;
+static const void* kTcDst = &kTcDst; static const void* kTcCb = &kTcCb; static const void* kTcOn = &kTcOn; static const void* kTcSrc = &kTcSrc;
+static id w_tc_re(id s, SEL c, MTLRenderPassDescriptor* d) {
+  id enc = ((id(*)(id, SEL, id))g_tc_re)(s, c, d);
+  MTLRenderPassColorAttachmentDescriptor* a = d.colorAttachments[0]; id<MTLTexture> t = a.texture;
+  if (enc && !g_tc_off && t && t.iosurface && t.textureType == MTLTextureType2D && a.loadAction == MTLLoadActionLoad) {
+    objc_setAssociatedObject(enc, kTcDst, t, OBJC_ASSOCIATION_RETAIN); objc_setAssociatedObject(enc, kTcCb, s, OBJC_ASSOCIATION_ASSIGN);
+  }
+  return enc;
+}
+static void w_tc_ps(id s, SEL c, id p) {
+  if (p && objc_getAssociatedObject(s, kTcDst))
+    objc_setAssociatedObject(s, kTcOn, [objc_getAssociatedObject(p, kTcName) isEqualToString:@"TextureCopy"] ? @1 : nil, OBJC_ASSOCIATION_RETAIN);
+  ((void(*)(id, SEL, id))g_tc_ps)(s, c, p);
+}
+static void w_tc_ft(id s, SEL c, id<MTLTexture> t, NSUInteger i) {
+  if (i == 0 && t && objc_getAssociatedObject(s, kTcOn)) {
+    id<MTLTexture> dst = objc_getAssociatedObject(s, kTcDst);
+    if (dst && dst != t && t.iosurface && t.textureType == MTLTextureType2D && t.width == dst.width && t.height == dst.height && t.pixelFormat == dst.pixelFormat)
+      objc_setAssociatedObject(s, kTcSrc, t, OBJC_ASSOCIATION_RETAIN);
+  }
+  ((void(*)(id, SEL, id, NSUInteger))g_tc_ft)(s, c, t, i);
+}
+static void w_tc_end(id s, SEL c) {
+  id<MTLTexture> src = [objc_getAssociatedObject(s, kTcSrc) retain], dst = [objc_getAssociatedObject(s, kTcDst) retain];
+  id cb = src ? objc_getAssociatedObject(s, kTcCb) : nil;
+  ((void(*)(id, SEL))g_tc_end)(s, c);
+  if (src && dst && cb && !g_tc_off) {
+    id<MTLBlitCommandEncoder> bl = [(id<MTLCommandBuffer>)cb blitCommandEncoder];
+    if (bl) {
+      [bl copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(dst.width, dst.height, 1)
+                toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [bl endEncoding];
+      static long k; if (++k <= 2 || !(k & (k - 1))) LOG("v25: TextureCopy pass followed by a blit of the whole screen buffer (n=%ld)", k);
+    }
+  }
+  [src release]; [dst release];
+}
+static void install_tc(void) {
+  static int done; if (done || strcmp(getprogname(), "WindowServer") || getenv("XE_TC_NATIVO")) return;
+  if ([[NSProcessInfo processInfo] operatingSystemVersion].majorVersion < 27) { done = 1; g_tc_re = (IMP)1; return; }
+  g_tc_ws = 1;   // from here on every pipeline remembers its fragment function, also if the driver classes come later
+  Class cb = objc_getClass("MTLIGAccelCommandBuffer"), re = objc_getClass("MTLIGAccelRenderCommandEncoder");
+  if (!cb || !re) return;
+  done = 1;
+  g_tc_re = troca(cb, "renderCommandEncoderWithDescriptor:", (IMP)w_tc_re);
+  g_tc_ps = troca(re, "setRenderPipelineState:", (IMP)w_tc_ps);
+  g_tc_ft = troca(re, "setFragmentTexture:atIndex:", (IMP)w_tc_ft);
+  g_tc_end = troca(re, "endEncoding", (IMP)w_tc_end);
+  LOG("v25: sincronização dos buffers de tela do macOS 27 instalada (re=%d ps=%d ft=%d end=%d)", !!g_tc_re, !!g_tc_ps, !!g_tc_ft, !!g_tc_end);
+}
+
 // v24 (29/10): CHAVES AO VIVO para medir custo sem reiniciar. /private/var/tmp/xedrv.off (lido 1x/s em cada processo):
 // 'o' = sem ordem compute/render (v21 A), 'b' = sem barreira serial emulada (v21 B, vale para encoders novos),
-// 'x' = sem a correção do desfoque (v23). Arquivo ausente = tudo ligado. As variáveis de ambiente continuam valendo.
+// 'x' = sem a correção do desfoque (v23), 't' = sem a cópia dos buffers de tela do macOS 27 (v25). Arquivo ausente = tudo ligado. As variáveis de ambiente continuam valendo.
 static int g_env_ord, g_env_bar;
 static void install_chaves(void) {
   static int done; if (done) return; done = 1;
@@ -847,6 +910,8 @@ static void install_chaves(void) {
     int o = g_env_ord || strchr(b, 'o') != NULL, ba = g_env_bar || strchr(b, 'b') != NULL, x = strchr(b, 'x') != NULL;
     if (g_ce != (IMP)1 && (o != g_ord_off || ba != g_bar_off)) { LOG("v24: ordem compute %s, barreira serial %s", o ? "DESLIGADA" : "ligada", ba ? "DESLIGADA" : "ligada"); g_ord_off = o; g_bar_off = ba; }
     if (x != g_xf_off) { if (g_xf_re) LOG("v24: correção do desfoque %s", x ? "DESLIGADA" : "ligada"); g_xf_off = x; }
+    int tc = strchr(b, 't') != NULL;
+    if (tc != g_tc_off) { if (g_tc_ws) LOG("v25: cópia dos buffers de tela %s", tc ? "DESLIGADA" : "ligada"); g_tc_off = tc; }
   });
   dispatch_resume(t);
 }
@@ -861,6 +926,7 @@ static void* late(void* a) {
     if (!g_fill && objc_getClass("MTLIGAccelBlitCommandEncoder")) install_fillfix();
     if (!g_ce && objc_getClass("MTLIGAccelCommandBuffer")) install_ordem();
     if (!g_xf_re) install_xhf();
+    if (!g_tc_re) install_tc();
     if (!(e && p && r && g_tex_dev && g_fill && g_ce)) usleep(500);
   }
   LOG("instalação tardia: entries=%d pd=%d rhm=%d", e, p, r);
@@ -877,6 +943,7 @@ __attribute__((constructor)) static void xedrv17_init(void) {
   install_fillfix();
   install_ordem();
   install_xhf();
+  install_tc();
   install_chaves();
   int e = install_entries(), p = install_pd(), r = install_rhm();
   LOG("carregada em %s[%d]: entries=%d pd=%d rhm=%d layout=%d lab=%d", getprogname(), getpid(), e, p, r, g_layout_ok, access(LAB_FLAG, F_OK) == 0);
